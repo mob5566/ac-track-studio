@@ -887,21 +887,28 @@ export const TrackViewport: React.FC<TrackViewportProps> = ({
     engine.renderNow();
   }, [showWireframe]);
 
-  // Sync Spline Fly-Through Preview lifecycle
+  // Sync Spline Fly-Through Preview lifecycle (supports both Create spline and Edit-Mode fast_lane.ai)
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
     const hideCreate = Boolean(viewportHooks?.hideCreateTrack);
+    const activeSpline =
+      hideCreate && viewportHooks?.externalFlythroughSpline
+        ? viewportHooks.externalFlythroughSpline
+        : useStudioStore.getState().project.mainSpline;
 
     if (isFlythroughActive && !engine.wasFlythroughActive) {
       engine.wasFlythroughActive = true;
       engine.orbitControls.enabled = false;
       setGizmoInteractive(engine, false);
       engine.flythroughController.start(
-        useStudioStore.getState().project.mainSpline,
+        activeSpline,
         engine.camera,
         engine.orbitControls,
       );
+      engine.renderNow();
+    } else if (isFlythroughActive && engine.wasFlythroughActive && hideCreate && viewportHooks?.externalFlythroughSpline) {
+      engine.flythroughController.updateSpline(viewportHooks.externalFlythroughSpline);
       engine.renderNow();
     } else if (!isFlythroughActive && engine.wasFlythroughActive) {
       engine.wasFlythroughActive = false;
@@ -910,7 +917,7 @@ export const TrackViewport: React.FC<TrackViewportProps> = ({
       setGizmoInteractive(engine, !hideCreate);
       engine.renderNow();
     }
-  }, [isFlythroughActive, viewportHooks?.hideCreateTrack]);
+  }, [isFlythroughActive, viewportHooks?.hideCreateTrack, viewportHooks?.externalFlythroughSpline]);
 
   // Sync M4 create-track visibility & gizmo pointer interactivity
   useEffect(() => {

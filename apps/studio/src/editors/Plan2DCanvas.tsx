@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createSplineEvaluator,
   extractRangeFrames,
@@ -17,7 +17,37 @@ import {
 } from './canvas-utils';
 import { extractEditMode2dData } from './edit-mode-2d';
 
+const MIN_PLAN_ZOOM = 0.5;
+const MAX_PLAN_ZOOM = 12;
+
+function clampPlanZoom(z: number): number {
+  return Math.max(MIN_PLAN_ZOOM, Math.min(MAX_PLAN_ZOOM, z));
+}
+
+function applyZoomPanBounds(
+  base: PlanBounds,
+  zoom: number,
+  pan: { dx: number; dz: number },
+): PlanBounds {
+  if (Math.abs(zoom - 1) < 1e-4 && Math.abs(pan.dx) < 1e-4 && Math.abs(pan.dz) < 1e-4) {
+    return base;
+  }
+  const cx = (base.minX + base.maxX) * 0.5 + pan.dx;
+  const cz = (base.minZ + base.maxZ) * 0.5 + pan.dz;
+  const halfX = (base.spanX * 0.5) / zoom;
+  const halfZ = (base.spanZ * 0.5) / zoom;
+  return {
+    minX: cx - halfX,
+    maxX: cx + halfX,
+    minZ: cz - halfZ,
+    maxZ: cz + halfZ,
+    spanX: halfX * 2,
+    spanZ: halfZ * 2,
+  };
+}
+
 function chooseGridStep(spanMeters: number): number {
+  if (spanMeters <= 60) return 10;
   if (spanMeters <= 250) return 25;
   if (spanMeters <= 600) return 50;
   if (spanMeters <= 1200) return 100;
@@ -52,7 +82,17 @@ export const Plan2DCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const draggingNodeRef = useRef<number | null>(null);
+  const panningRef = useRef<{
+    startPx: number;
+    startPy: number;
+    startDx: number;
+    startDz: number;
+    scale: number;
+  } | null>(null);
   const frozenBoundsRef = useRef<PlanBounds | null>(null);
+
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ dx: number; dz: number }>({ dx: 0, dz: 0 });
 
   const mode = useStudioStore((s) => s.mode);
   const project = useStudioStore((s) => s.project);
@@ -67,6 +107,15 @@ export const Plan2DCanvas: React.FC = () => {
 
   const isEditWithTrack =
     mode === 'edit' && (existingBundle !== null || kn5Scene !== null || kn5Encrypted);
+
+  // Reset zoom & pan when switching mode or loading a different track
+  const trackContextKey = isEditWithTrack
+    ? `edit:${existingBundle?.trackId ?? kn5Scene?.root.name ?? 'kn5'}`
+    : `create:${project.id}`;
+  useEffect(() => {
+    setZoom(1);
+    setPan({ dx: 0, dz: 0 });
+  }, [trackContextKey]);
 
   const editData = useMemo(() => {
     if (!isEditWithTrack) return null;
@@ -85,6 +134,12 @@ export const Plan2DCanvas: React.FC = () => {
     return { evaluator, mainFrames, pitFrames, bounds };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, projectRevision]);
+
+  const baseBounds = editData ? editData.bounds : sampled.bounds;
+  const viewBounds = useMemo(
+    () => applyZoomPanBounds(baseBounds, zoom, pan),
+    [baseBounds, zoom, pan],
+  );
 
   const drawPlan = useCallback(() => {
     const canvas = canvasRef.current;
@@ -108,9 +163,7 @@ export const Plan2DCanvas: React.FC = () => {
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const activeBounds = editData
-      ? editData.bounds
-      : (frozenBoundsRef.current ?? sampled.bounds);
+    const activeBounds = frozenBoundsRef.current ?? viewBounds;
     const { scale } = getPlanProjectionScale(activeBounds, cssW, cssH);
 
     // 1. Dark CAD backdrop
@@ -385,7 +438,7 @@ export const Plan2DCanvas: React.FC = () => {
     ctx.fillText(`${displayMeters} m`, bx + 4, by - 3);
 
     ctx.restore();
-  }, [editData, project, sampled, selectedNodeIndex]);
+  }, [editData, project, sampled, selectedNodeIndex, viewBounds]);
 
   useEffect(() => {
     drawPlan();
@@ -406,71 +459,166 @@ export const Plan2DCanvas: React.FC = () => {
         frozenBoundsRef.current = null;
         useStudioStore.getState().endDragMutation();
       }
+      panningRef.current = null;
     };
   }, []);
 
+  const handleZoomBy = useCallback((factor: number) => {
+    setZoom((prev) => clampPlanZoom(Number((prev * factor).toFixed(3))));
+  }, []);
+
+  const handleResetZoom = useCallback(() => {
+    setZoom(1);
+    setPan({ dx: 0, dz: 0 });
+  }, []);
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    const nextZoom = clampPlanZoom(Number((zoom * factor).toFixed(3)));
+    if (Math.abs(nextZoom - zoom) < 1e-4) return;
+
+    // Keep world point under cursor stationary while zooming
+    const beforeWorld = planCanvasToWorld(px, py, viewBounds, rect.width, rect.height);
+    const nextBounds = applyZoomPanBounds(baseBounds, nextZoom, pan);
+    const afterWorld = planCanvasToWorld(px, py, nextBounds, rect.width, rect.height);
+    setZoom(nextZoom);
+    setPan((prev) => ({
+      dx: prev.dx + (beforeWorld.x - afterWorld.x),
+      dz: prev.dz + (beforeWorld.z - afterWorld.z),
+    }));
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (isEditWithTrack) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
 
-    const hitIdx = hitTestPlanNodes(
-      px,
-      py,
-      project.mainSpline.nodes,
-      sampled.bounds,
-      rect.width,
-      rect.height,
-      14,
-    );
-    if (hitIdx !== null) {
-      const store = useStudioStore.getState();
-      store.selectNode(hitIdx);
-      store.beginDragMutation();
-      draggingNodeRef.current = hitIdx;
-      frozenBoundsRef.current = sampled.bounds;
-      canvas.setPointerCapture?.(e.pointerId);
+    if (!isEditWithTrack && e.button === 0 && !e.shiftKey) {
+      const hitIdx = hitTestPlanNodes(
+        px,
+        py,
+        project.mainSpline.nodes,
+        viewBounds,
+        rect.width,
+        rect.height,
+        14,
+      );
+      if (hitIdx !== null) {
+        const store = useStudioStore.getState();
+        store.selectNode(hitIdx);
+        store.beginDragMutation();
+        draggingNodeRef.current = hitIdx;
+        frozenBoundsRef.current = viewBounds;
+        canvas.setPointerCapture?.(e.pointerId);
+        return;
+      }
     }
+
+    // Pan when dragging empty space, in Edit Mode, or with Shift / middle mouse button
+    const { scale } = getPlanProjectionScale(viewBounds, rect.width, rect.height);
+    panningRef.current = {
+      startPx: px,
+      startPy: py,
+      startDx: pan.dx,
+      startDz: pan.dz,
+      scale: Math.max(1e-4, scale),
+    };
+    canvas.setPointerCapture?.(e.pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const idx = draggingNodeRef.current;
-    const bounds = frozenBoundsRef.current;
     const canvas = canvasRef.current;
-    if (idx === null || !bounds || !canvas) return;
-
+    if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
-    const world = planCanvasToWorld(px, py, bounds, rect.width, rect.height);
-    useStudioStore.getState().updateNodeDuringDrag(idx, {
-      x: Number(world.x.toFixed(2)),
-      z: Number(world.z.toFixed(2)),
-    });
+
+    const idx = draggingNodeRef.current;
+    const bounds = frozenBoundsRef.current;
+    if (idx !== null && bounds) {
+      const world = planCanvasToWorld(px, py, bounds, rect.width, rect.height);
+      useStudioStore.getState().updateNodeDuringDrag(idx, {
+        x: Number(world.x.toFixed(2)),
+        z: Number(world.z.toFixed(2)),
+      });
+      return;
+    }
+
+    const panState = panningRef.current;
+    if (panState) {
+      const dPx = px - panState.startPx;
+      const dPy = py - panState.startPy;
+      setPan({
+        dx: panState.startDx - dPx / panState.scale,
+        dz: panState.startDz - dPy / panState.scale,
+      });
+    }
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (draggingNodeRef.current === null) return;
-    draggingNodeRef.current = null;
-    frozenBoundsRef.current = null;
-    useStudioStore.getState().endDragMutation();
-    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    if (draggingNodeRef.current !== null) {
+      draggingNodeRef.current = null;
+      frozenBoundsRef.current = null;
+      useStudioStore.getState().endDragMutation();
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      drawPlan();
+      return;
     }
-    drawPlan();
+    if (panningRef.current !== null) {
+      panningRef.current = null;
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
   };
 
   return (
     <div className="canvas-pane">
       <div className="canvas-pane-header">
         <span>2D Top-Down Plan (XZ)</span>
-        <span className="canvas-pane-meta">
-          {editData
-            ? `${editData.trackLabel}${editData.totalLengthMeters > 0 ? ` · ${Math.round(editData.totalLengthMeters)} m` : ''}${editData.markers.length > 0 ? ` · ${editData.markers.length} AC` : ''}`
-            : `${project.mainSpline.closed ? 'Closed' : 'A-to-B'} · ${project.mainSpline.nodes.length} nodes${project.pitLane?.enabled ? ' · Pit' : ''}`}
+        <span className="canvas-pane-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span>
+            {editData
+              ? `${editData.trackLabel}${editData.totalLengthMeters > 0 ? ` · ${Math.round(editData.totalLengthMeters)} m` : ''}${editData.markers.length > 0 ? ` · ${editData.markers.length} AC` : ''}`
+              : `${project.mainSpline.closed ? 'Closed' : 'A-to-B'} · ${project.mainSpline.nodes.length} nodes${project.pitLane?.enabled ? ' · Pit' : ''}`}
+          </span>
+          <button
+            type="button"
+            data-testid="plan-2d-zoom-out"
+            title="Zoom out 2D plan"
+            onClick={() => handleZoomBy(1 / 1.35)}
+            style={{ padding: '0 5px', fontSize: 11, lineHeight: '16px', cursor: 'pointer' }}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            data-testid="plan-2d-zoom-reset"
+            title="Reset 2D plan zoom & pan"
+            onClick={handleResetZoom}
+            style={{ padding: '0 5px', fontSize: 10, lineHeight: '16px', cursor: 'pointer' }}
+          >
+            {zoom.toFixed(1)}×
+          </button>
+          <button
+            type="button"
+            data-testid="plan-2d-zoom-in"
+            title="Zoom in 2D plan"
+            onClick={() => handleZoomBy(1.35)}
+            style={{ padding: '0 5px', fontSize: 11, lineHeight: '16px', cursor: 'pointer' }}
+          >
+            +
+          </button>
         </span>
       </div>
       <div ref={containerRef} className="canvas-pane-body">
@@ -479,6 +627,7 @@ export const Plan2DCanvas: React.FC = () => {
           data-testid="plan-2d-canvas"
           className="editor-2d-canvas"
           aria-label="2D Top-Down Track Plan"
+          onWheel={handleWheel}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishDrag}

@@ -8,9 +8,12 @@ import { TrackIoSubBar } from './import-export';
 import {
   EncryptedKn5Banner,
   OutlinerTabPanel,
+  aiSplineToFlythroughRoadSpline,
+  buildAiLine3dOverlay,
   buildCompositeModelGroup,
   buildExternalKn5Scene,
   buildMarkerAndSelectionOverlay,
+  extractActiveLayoutAiSpline,
   resolveSecondaryModelEntries,
   type BuiltCompositeModel,
   type BuiltExternalScene,
@@ -174,7 +177,19 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
     baseKn5Path,
   ]);
 
-  // Rebuild 3D AC markers & amber selection highlight without reframing camera
+  // Extract active layout AI spline for 3D AI line overlay & Edit-Mode Fly-Through preview
+  const activeEditAiSpline = useMemo(() => {
+    if (!enabled || mode !== 'edit' || !existingBundle) return null;
+    return extractActiveLayoutAiSpline(existingBundle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, mode, existingBundle, existingBundle?.layoutId, bundleRevision]);
+
+  const externalFlythroughSpline = useMemo(() => {
+    if (!activeEditAiSpline) return null;
+    return aiSplineToFlythroughRoadSpline(activeEditAiSpline);
+  }, [activeEditAiSpline]);
+
+  // Rebuild 3D AC markers, 3D AI racing line & amber selection highlight without reframing camera
   useEffect(() => {
     if (!enabled) {
       setBuiltMarkers(null);
@@ -189,10 +204,21 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
       selectedNodeName: selectedSceneNodeName,
       mode,
     });
+
+    const aiOverlay =
+      mode === 'edit' && activeEditAiSpline ? buildAiLine3dOverlay(activeEditAiSpline) : null;
+    if (aiOverlay) {
+      nextMarkers.group.add(aiOverlay.group);
+    }
+
     setBuiltMarkers(nextMarkers);
     setExternalRenderVersion((v) => v + 1);
 
     return () => {
+      if (aiOverlay) {
+        nextMarkers.group.remove(aiOverlay.group);
+        aiOverlay.dispose();
+      }
       nextMarkers.dispose();
     };
   }, [
@@ -203,6 +229,7 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
     overlayObjects,
     createPlacedObjects,
     selectedSceneNodeName,
+    activeEditAiSpline,
   ]);
 
   const handleRoadSurfaceClick = useCallback((hit: RoadHitInfo) => {
@@ -230,6 +257,7 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
     return {
       externalSceneGroup: mode === 'edit' ? (builtExternal?.group ?? null) : null,
       markerOverlayGroup: builtMarkers?.group ?? null,
+      externalFlythroughSpline: mode === 'edit' ? externalFlythroughSpline : null,
       externalRenderVersion,
       hideCreateTrack,
       isPlacementActive,
@@ -241,6 +269,7 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
     mode,
     builtExternal,
     builtMarkers,
+    externalFlythroughSpline,
     externalRenderVersion,
     hideCreateTrack,
     isPlacementActive,

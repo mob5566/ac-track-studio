@@ -4,6 +4,7 @@ import type {
   Kn5Scene,
   OverlayObject,
   PlacedAcObjectType,
+  RoadSpline,
   TrackBundle,
   TrackProject,
   ValidationReport,
@@ -62,6 +63,7 @@ export type CustomTextureSlot = 'road' | 'kerb' | 'grass' | 'sand' | 'pit' | 'wa
 export interface ViewportExtensionHooks {
   externalSceneGroup?: THREE.Group | null;
   markerOverlayGroup?: THREE.Group | null;
+  externalFlythroughSpline?: RoadSpline | null;
   externalRenderVersion?: number;
   hideCreateTrack?: boolean;
   isPlacementActive?: boolean;
