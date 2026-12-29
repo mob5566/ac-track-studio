@@ -1,0 +1,15 @@
+# Ignore home directory dotfiles & local environment state
+.*
+!.gitignore
+
+# Dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# Logs & temporary test artifacts
+*.log
+e2e/.tmp/
+e2e/screenshots/
+coverage/
