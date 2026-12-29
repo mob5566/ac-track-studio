@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Kn5Node } from '@ac-studio/core';
+import * as THREE from 'three';
+import type { Kn5Node, Kn5Scene } from '@ac-studio/core';
 import { useStudioStore } from './store/studioStore';
 import type { RoadHitInfo, StudioExtensions, ViewportExtensionHooks } from './store/types';
 import { workerClient } from './workers';
@@ -7,8 +8,11 @@ import { TrackIoSubBar } from './import-export';
 import {
   EncryptedKn5Banner,
   OutlinerTabPanel,
+  buildCompositeModelGroup,
   buildExternalKn5Scene,
   buildMarkerAndSelectionOverlay,
+  resolveSecondaryModelEntries,
+  type BuiltCompositeModel,
   type BuiltExternalScene,
   type BuiltMarkerOverlay,
 } from './inspector';
@@ -41,6 +45,8 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
   const kn5Encrypted = useStudioStore((s) => s.m4.kn5Encrypted);
   const kn5Revision = useStudioStore((s) => s.m4.kn5Revision);
   const existingBundle = useStudioStore((s) => s.m4.existingBundle);
+  const baseKn5Path = useStudioStore((s) => s.m4.baseKn5Path);
+  const bundleRevision = useStudioStore((s) => s.m4.bundleRevision);
   const overlayObjects = useStudioStore((s) => s.m4.overlayObjects);
   const selectedSceneNodeName = useStudioStore((s) => s.m4.selectedSceneNodeName);
   const isPlacementActive = useStudioStore((s) => s.m4.isPlacementActive);
@@ -62,6 +68,10 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
   const [builtMarkers, setBuiltMarkers] = useState<BuiltMarkerOverlay | null>(null);
   const [externalRenderVersion, setExternalRenderVersion] = useState(0);
   const externalRef = useRef<BuiltExternalScene | null>(null);
+  const secondaryCacheRef = useRef<{ trackId: string | null; scenes: Map<string, Kn5Scene> }>({
+    trackId: null,
+    scenes: new Map(),
+  });
 
   const hasOverlayPrimitivesKey = useMemo(
     () =>
@@ -96,6 +106,73 @@ export function useM4StudioExtensions(enabled: boolean): StudioExtensions {
       }
     };
   }, [enabled, mode, kn5Scene, kn5Encrypted, kn5Revision, hasOverlayPrimitivesKey]);
+
+  // Progressively parse & composite secondary [MODEL_1..N] KN5 files from models_<layout>.ini
+  // directly onto builtExternal.group so layout switching updates live without reframing the camera.
+  useEffect(() => {
+    if (!enabled || mode !== 'edit' || !builtExternal || !existingBundle) {
+      return;
+    }
+
+    if (secondaryCacheRef.current.trackId !== existingBundle.trackId) {
+      secondaryCacheRef.current = { trackId: existingBundle.trackId, scenes: new Map() };
+    }
+
+    const entries = resolveSecondaryModelEntries(existingBundle, baseKn5Path);
+    if (entries.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    const compositeContainer = new THREE.Group();
+    compositeContainer.name = 'secondary_models_composite';
+    builtExternal.group.add(compositeContainer);
+    const mounted: BuiltCompositeModel[] = [];
+
+    const loadAll = async () => {
+      for (const entry of entries) {
+        if (cancelled) return;
+        let parsedScene = secondaryCacheRef.current.scenes.get(entry.cacheKey);
+        if (!parsedScene) {
+          try {
+            const parsed = await workerClient.parseKn5(entry.bytes);
+            if (cancelled) return;
+            if (!parsed.ok || !parsed.scene) continue;
+            parsedScene = parsed.scene;
+            secondaryCacheRef.current.scenes.set(entry.cacheKey, parsedScene);
+          } catch {
+            continue;
+          }
+        }
+        if (cancelled) return;
+        const builtModel = buildCompositeModelGroup(parsedScene, entry.position, entry.rotationDeg);
+        mounted.push(builtModel);
+        compositeContainer.add(builtModel.group);
+        compositeContainer.updateMatrixWorld(true);
+        setExternalRenderVersion((v) => v + 1);
+      }
+    };
+
+    void loadAll();
+
+    return () => {
+      cancelled = true;
+      builtExternal.group.remove(compositeContainer);
+      compositeContainer.clear();
+      for (const m of mounted) {
+        m.dispose();
+      }
+      setExternalRenderVersion((v) => v + 1);
+    };
+  }, [
+    enabled,
+    mode,
+    builtExternal,
+    existingBundle,
+    existingBundle?.layoutId,
+    bundleRevision,
+    baseKn5Path,
+  ]);
 
   // Rebuild 3D AC markers & amber selection highlight without reframing camera
   useEffect(() => {

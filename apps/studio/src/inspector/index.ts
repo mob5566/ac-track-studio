@@ -1,4 +1,5 @@
 export * from './kn5-scene-builder';
+export * from './composite-models';
 export * from './DualModeBar';
 export * from './SceneOutlinerPanel';
 export * from './MaterialInspectorPanel';
