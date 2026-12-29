@@ -1,6 +1,8 @@
 # Ignore home directory dotfiles & local environment state
 .*
 !.gitignore
+!.github/
+!.github/**
 
 # Dependencies & build outputs
 node_modules/
