@@ -15,6 +15,7 @@ import {
   worldToPlanCanvas,
   type PlanBounds,
 } from './canvas-utils';
+import { extractEditMode2dData } from './edit-mode-2d';
 
 function chooseGridStep(spanMeters: number): number {
   if (spanMeters <= 250) return 25;
@@ -53,9 +54,25 @@ export const Plan2DCanvas: React.FC = () => {
   const draggingNodeRef = useRef<number | null>(null);
   const frozenBoundsRef = useRef<PlanBounds | null>(null);
 
+  const mode = useStudioStore((s) => s.mode);
   const project = useStudioStore((s) => s.project);
   const projectRevision = useStudioStore((s) => s.projectRevision);
   const selectedNodeIndex = useStudioStore((s) => s.selectedNodeIndex);
+  const existingBundle = useStudioStore((s) => s.m4.existingBundle);
+  const kn5Scene = useStudioStore((s) => s.m4.kn5Scene);
+  const kn5Encrypted = useStudioStore((s) => s.m4.kn5Encrypted);
+  const kn5Revision = useStudioStore((s) => s.m4.kn5Revision);
+  const bundleRevision = useStudioStore((s) => s.m4.bundleRevision);
+  const overlayObjects = useStudioStore((s) => s.m4.overlayObjects);
+
+  const isEditWithTrack =
+    mode === 'edit' && (existingBundle !== null || kn5Scene !== null || kn5Encrypted);
+
+  const editData = useMemo(() => {
+    if (!isEditWithTrack) return null;
+    return extractEditMode2dData(existingBundle, kn5Scene, overlayObjects);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEditWithTrack, existingBundle, existingBundle?.layoutId, kn5Scene, kn5Revision, bundleRevision, overlayObjects]);
 
   const sampled = useMemo(() => {
     const evaluator = createSplineEvaluator(project.mainSpline);
@@ -91,7 +108,9 @@ export const Plan2DCanvas: React.FC = () => {
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const activeBounds = frozenBoundsRef.current ?? sampled.bounds;
+    const activeBounds = editData
+      ? editData.bounds
+      : (frozenBoundsRef.current ?? sampled.bounds);
     const { scale } = getPlanProjectionScale(activeBounds, cssW, cssH);
 
     // 1. Dark CAD backdrop
@@ -117,6 +136,84 @@ export const Plan2DCanvas: React.FC = () => {
       ctx.moveTo(0, p1.py);
       ctx.lineTo(cssW, p1.py);
       ctx.stroke();
+    }
+
+    if (editData) {
+      if (!editData.hasGeometry) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('No 2D geometry / AI spline available in active layout', cssW / 2, cssH / 2);
+      } else {
+        // Road surface vertex cloud from 1ROAD / KN5 geometry
+        if (editData.roadPointsXZ.length > 0) {
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.42)';
+          for (const [wx, wz] of editData.roadPointsXZ) {
+            const pt = worldToPlanCanvas(wx, wz, activeBounds, cssW, cssH);
+            ctx.fillRect(pt.px - 1, pt.py - 1, 2.2, 2.2);
+          }
+        }
+        // AI fast_lane spline centerline
+        if (editData.aiPoints.length >= 2) {
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          for (let i = 0; i < editData.aiPoints.length; i += 1) {
+            const p = editData.aiPoints[i]!;
+            const pt = worldToPlanCanvas(p.x, p.z, activeBounds, cssW, cssH);
+            if (i === 0) ctx.moveTo(pt.px, pt.py);
+            else ctx.lineTo(pt.px, pt.py);
+          }
+          ctx.stroke();
+
+          // Point 0 start marker
+          const p0 = editData.aiPoints[0]!;
+          const pt0 = worldToPlanCanvas(p0.x, p0.z, activeBounds, cssW, cssH);
+          ctx.beginPath();
+          ctx.arc(pt0.px, pt0.py, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#10b981';
+          ctx.fill();
+        }
+        // AC_* spawns, timing gates & overlay markers
+        for (const m of editData.markers) {
+          const pt = worldToPlanCanvas(m.x, m.z, activeBounds, cssW, cssH);
+          ctx.beginPath();
+          ctx.arc(pt.px, pt.py, m.kind === 'overlay' ? 4 : 3, 0, Math.PI * 2);
+          ctx.fillStyle =
+            m.kind === 'pit'
+              ? '#a855f7'
+              : m.kind === 'start'
+                ? '#10b981'
+                : m.kind === 'time'
+                  ? '#f59e0b'
+                  : '#22d3ee';
+          ctx.fill();
+        }
+      }
+
+      // Scale bar
+      const barMeters = gridStep;
+      const barPx = Math.max(24, Math.min(100, barMeters * scale));
+      const displayMeters = Math.max(1, Math.round(barPx / scale));
+      const bx = 12;
+      const by = cssH - 12;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(bx, by - 4);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + barPx, by);
+      ctx.lineTo(bx + barPx, by - 4);
+      ctx.stroke();
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '9px monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`${displayMeters} m`, bx + 4, by - 3);
+
+      ctx.restore();
+      return;
     }
 
     // 3. Road ribbon (asphalt fill + border)
@@ -288,7 +385,7 @@ export const Plan2DCanvas: React.FC = () => {
     ctx.fillText(`${displayMeters} m`, bx + 4, by - 3);
 
     ctx.restore();
-  }, [project, sampled, selectedNodeIndex]);
+  }, [editData, project, sampled, selectedNodeIndex]);
 
   useEffect(() => {
     drawPlan();
@@ -313,6 +410,7 @@ export const Plan2DCanvas: React.FC = () => {
   }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isEditWithTrack) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -370,8 +468,9 @@ export const Plan2DCanvas: React.FC = () => {
       <div className="canvas-pane-header">
         <span>2D Top-Down Plan (XZ)</span>
         <span className="canvas-pane-meta">
-          {project.mainSpline.closed ? 'Closed' : 'A-to-B'} · {project.mainSpline.nodes.length} nodes
-          {project.pitLane?.enabled ? ' · Pit' : ''}
+          {editData
+            ? `${editData.trackLabel}${editData.totalLengthMeters > 0 ? ` · ${Math.round(editData.totalLengthMeters)} m` : ''}${editData.markers.length > 0 ? ` · ${editData.markers.length} AC` : ''}`
+            : `${project.mainSpline.closed ? 'Closed' : 'A-to-B'} · ${project.mainSpline.nodes.length} nodes${project.pitLane?.enabled ? ' · Pit' : ''}`}
         </span>
       </div>
       <div ref={containerRef} className="canvas-pane-body">

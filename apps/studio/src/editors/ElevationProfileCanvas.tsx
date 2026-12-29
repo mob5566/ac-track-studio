@@ -9,6 +9,7 @@ import {
   elevationYToCanvasPy,
   type ElevationStats,
 } from './canvas-utils';
+import { extractEditMode2dData } from './edit-mode-2d';
 
 export const ElevationProfileCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -16,9 +17,24 @@ export const ElevationProfileCanvas: React.FC = () => {
   const draggingNodeRef = useRef<number | null>(null);
   const frozenStatsRef = useRef<ElevationStats | null>(null);
 
+  const mode = useStudioStore((s) => s.mode);
   const project = useStudioStore((s) => s.project);
   const projectRevision = useStudioStore((s) => s.projectRevision);
   const selectedNodeIndex = useStudioStore((s) => s.selectedNodeIndex);
+  const existingBundle = useStudioStore((s) => s.m4.existingBundle);
+  const kn5Scene = useStudioStore((s) => s.m4.kn5Scene);
+  const kn5Encrypted = useStudioStore((s) => s.m4.kn5Encrypted);
+  const bundleRevision = useStudioStore((s) => s.m4.bundleRevision);
+  const overlayObjects = useStudioStore((s) => s.m4.overlayObjects);
+
+  const isEditWithTrack =
+    mode === 'edit' && (existingBundle !== null || kn5Scene !== null || kn5Encrypted);
+
+  const editData = useMemo(() => {
+    if (!isEditWithTrack) return null;
+    return extractEditMode2dData(existingBundle, kn5Scene, overlayObjects);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEditWithTrack, existingBundle, existingBundle?.layoutId, kn5Scene, bundleRevision, overlayObjects]);
 
   const telemetry = useMemo(() => {
     const frames = sampleTrackSpline(project.mainSpline, 6.0);
@@ -50,15 +66,106 @@ export const ElevationProfileCanvas: React.FC = () => {
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const stats = frozenStatsRef.current ?? telemetry.stats;
-    const { frames, nodeTs } = telemetry;
-
     const plotLeft = ELEVATION_PADDING.left;
     const plotRight = cssW - ELEVATION_PADDING.right;
     const plotTop = ELEVATION_PADDING.top;
     const plotBottom = cssH - ELEVATION_PADDING.bottom;
     const plotW = Math.max(20, plotRight - plotLeft);
     const plotH = Math.max(20, plotBottom - plotTop);
+
+    if (editData) {
+      ctx.fillStyle = '#0c1118';
+      ctx.fillRect(0, 0, cssW, cssH);
+
+      const pts = editData.aiPoints;
+      if (pts.length < 2) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('No fast_lane.ai in active layout (elevation unavailable)', cssW / 2, cssH / 2);
+        ctx.restore();
+        return;
+      }
+
+      let minY = Infinity;
+      let maxY = -Infinity;
+      let minBank = -12;
+      let maxBank = 12;
+      for (const p of pts) {
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+        if (p.camberDeg < minBank) minBank = p.camberDeg;
+        if (p.camberDeg > maxBank) maxBank = p.camberDeg;
+      }
+      const yPad = Math.max(1, (maxY - minY) * 0.15);
+      const yLo = minY - yPad;
+      const yHi = maxY + yPad;
+      const tToPxEdit = (t: number) => plotLeft + Math.min(1, Math.max(0, t)) * plotW;
+      const yToPyEdit = (y: number) =>
+        plotTop + (1 - (y - yLo) / Math.max(1e-4, yHi - yLo)) * plotH;
+      const bankToPyEdit = (deg: number) =>
+        plotTop + (1 - (deg - minBank) / Math.max(1e-4, maxBank - minBank)) * plotH;
+
+      // Grid + Y ticks
+      ctx.strokeStyle = 'rgba(51, 65, 85, 0.42)';
+      ctx.lineWidth = 1;
+      ctx.font = '9px monospace';
+      for (let i = 0; i <= 4; i += 1) {
+        const frac = i / 4;
+        const py = plotTop + frac * plotH;
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, py);
+        ctx.lineTo(plotRight, py);
+        ctx.stroke();
+        const yVal = yHi - frac * (yHi - yLo);
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${yVal.toFixed(1)}m`, plotLeft - 4, py);
+      }
+
+      // Camber curve (amber dashed)
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += 1) {
+        const p = pts[i]!;
+        const px = tToPxEdit(p.t);
+        const py = bankToPyEdit(p.camberDeg);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      // Elevation curve (cyan fill + stroke)
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += 1) {
+        const p = pts[i]!;
+        const px = tToPxEdit(p.t);
+        const py = yToPyEdit(p.y);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.lineTo(plotRight, plotBottom);
+      ctx.lineTo(plotLeft, plotBottom);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.fill();
+
+      ctx.restore();
+      return;
+    }
+
+    const stats = frozenStatsRef.current ?? telemetry.stats;
+    const { frames, nodeTs } = telemetry;
 
     const tToPx = (t: number) => plotLeft + Math.min(1, Math.max(0, t)) * plotW;
     const yToPy = (y: number) => elevationYToCanvasPy(y, stats, cssH);
@@ -226,7 +333,7 @@ export const ElevationProfileCanvas: React.FC = () => {
     }
 
     ctx.restore();
-  }, [project, telemetry, selectedNodeIndex]);
+  }, [editData, project, telemetry, selectedNodeIndex]);
 
   useEffect(() => {
     drawGraph();
@@ -251,6 +358,7 @@ export const ElevationProfileCanvas: React.FC = () => {
   }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isEditWithTrack) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -314,7 +422,9 @@ export const ElevationProfileCanvas: React.FC = () => {
       <div className="canvas-pane-header">
         <span>Elevation (m) &amp; Banking (°) Profile</span>
         <span className="canvas-pane-meta">
-          {Math.round(telemetry.stats.totalLength)} m · Drag node vertically for Y
+          {editData
+            ? `${editData.trackLabel}${editData.totalLengthMeters > 0 ? ` · ${Math.round(editData.totalLengthMeters)} m (AI line)` : ' · No AI line'}`
+            : `${Math.round(telemetry.stats.totalLength)} m · Drag node vertically for Y`}
         </span>
       </div>
       <div ref={containerRef} className="canvas-pane-body">
